@@ -1,61 +1,43 @@
 #![no_std]
 #![allow(incomplete_features)]
 #![feature(generic_const_exprs)]
+//! RMT-driven async 1-Wire driver for `esp-hal` 1.1.x.
+//!
+//! Ported from upstream v0.4.0 (<https://github.com/jonored/esp-hal-rmt-onewire>)
+//! to the new `esp-hal::rmt` API:
+//! - `RxChannelAsync` / `TxChannelAsync` traits are gone; `Channel<'_, Async, Tx/Rx>`
+//!   carries inherent `transmit` / `receive` methods.
+//! - `PulseCode` is now a newtype around `u32`, so buffers are `[PulseCode; N]`
+//!   instead of `[u32; N]`, and `PulseCode::empty()` is spelled `end_marker()`.
+//! - `configure_tx` / `configure_rx` take a config only; pins are attached
+//!   separately via `Channel::with_pin`.
+//! - The explicit `stop_tx` on the TX channel is no longer needed: dropping
+//!   the `transmit` future runs `TxGuard::drop` which stops the channel.
 
-use core::marker::PhantomData;
 use embassy_futures::select::*;
-use esp_hal::{
-    gpio::{
-        interconnect::*, DriveMode, DriveStrength, Flex, InputConfig, Level, OutputConfig, Pin,
-        Pull,
-    },
-    rmt::{
-        Channel, PulseCode, RxChannelAsync, RxChannelConfig, RxChannelCreator, RxChannelInternal,
-        TxChannelAsync, TxChannelConfig, TxChannelCreator, TxChannelInternal,
-    },
-    Async,
+use esp_hal::Async;
+use esp_hal::gpio::interconnect::InputSignal;
+use esp_hal::gpio::{
+    DriveMode, DriveStrength, Flex, InputConfig, Level, OutputConfig, Pin, Pull,
+};
+use esp_hal::rmt::{
+    Channel, PulseCode, Rx, RxChannelConfig, RxChannelCreator, Tx, TxChannelConfig,
+    TxChannelCreator,
 };
 
-pub trait OneWireConfig {
-    type Rx: RxChannelAsync;
-    type Tx: TxChannelAsync;
-    type TxRaw: TxChannelInternal;
-}
-
-#[derive(Default)]
-pub struct OneWireConfigZST<Rx: RxChannelAsync, Tx: TxChannelAsync, TxRaw: TxChannelInternal>(
-    PhantomData<Rx>,
-    PhantomData<Tx>,
-    PhantomData<TxRaw>,
-);
-
-impl<R: RxChannelAsync, T: TxChannelAsync, TR: TxChannelInternal> OneWireConfig
-    for OneWireConfigZST<R, T, TR>
-{
-    type Rx = R;
-    type Tx = T;
-    type TxRaw = TR;
-}
-
-pub struct OneWire<'a, C: OneWireConfig> {
-    rx: C::Rx,
-    tx: C::Tx,
+pub struct OneWire<'a> {
+    rx: Channel<'a, Async, Rx>,
+    tx: Channel<'a, Async, Tx>,
     input: InputSignal<'a>,
-    txchan: C::TxRaw, // Used for clearing a transmit transaction without driver support.
 }
 
-impl<'a, Rx: RxChannelInternal, Tx: TxChannelInternal>
-    OneWire<'a, OneWireConfigZST<Channel<Async, Rx>, Channel<Async, Tx>, Tx>>
-{
-    pub fn new<
-        Txc: TxChannelCreator<'a, Async, Raw = Tx>,
-        Rxc: RxChannelCreator<'a, Async, Raw = Rx>,
+impl<'a> OneWire<'a> {
+    pub fn new<Txc, Rxc, P>(txcc: Txc, rxcc: Rxc, pin: P) -> Result<Self, Error>
+    where
+        Txc: TxChannelCreator<'a, Async>,
+        Rxc: RxChannelCreator<'a, Async>,
         P: Pin + 'a,
-        >(
-        txcc: Txc,
-        rxcc: Rxc,
-        pin: P,
-    ) -> Result<Self, Error> {
+    {
         let rx_config = RxChannelConfig::default()
             .with_clk_divider(80)
             .with_idle_threshold(1000)
@@ -78,31 +60,26 @@ impl<'a, Rx: RxChannelInternal, Tx: TxChannelInternal>
         let (input, output) = pin.split();
 
         let tx = txcc
-            .configure_tx(output.with_output_inverter(true), tx_config)
-            .map_err(Error::SendError)?;
+            .configure_tx(&tx_config)
+            .map_err(Error::ConfigError)?
+            .with_pin(output.with_output_inverter(true));
         let rx = rxcc
-            .configure_rx(input.clone().with_input_inverter(true), rx_config)
-            .map_err(Error::ReceiveError)?;
+            .configure_rx(&rx_config)
+            .map_err(Error::ConfigError)?
+            .with_pin(input.clone().with_input_inverter(true));
 
-        Ok(OneWire {
-            rx,
-            tx,
-            input,
-            txchan: Txc::RAW,
-        })
+        Ok(OneWire { rx, tx, input })
     }
-}
 
-impl<'a, CFG: OneWireConfig> OneWire<'a, CFG> {
     pub async fn reset(&mut self) -> Result<bool, Error> {
         let data = [
             PulseCode::new(Level::Low, 60, Level::High, 600),
             PulseCode::new(Level::Low, 600, Level::Low, 0),
-            PulseCode::empty(),
+            PulseCode::end_marker(),
         ];
-        let mut indata = [PulseCode::empty(); 10];
+        let mut indata = [PulseCode::default(); 10];
 
-        let _res = self.send_and_receive(&mut indata, &data).await?;
+        self.send_and_receive(&mut indata, &data).await?;
 
         Ok(indata[0].length1() > 0
             && indata[0].length2() > 0
@@ -112,26 +89,47 @@ impl<'a, CFG: OneWireConfig> OneWire<'a, CFG> {
 
     pub async fn send_and_receive(
         &mut self,
-        indata: &mut [u32],
-        data: &[u32],
+        indata: &mut [PulseCode],
+        data: &[PulseCode],
     ) -> Result<(), Error> {
-        let delay = [PulseCode::new(Level::Low, 30000, Level::Low, 0)]; // timeout delay for 30ms using the RMT tx peripheral.
+        // Safety timeout pushed through the TX engine after the real
+        // payload. If RX wins the race, the embracing select drops the TX
+        // future and `TxGuard::drop` stops the channel for us — that's how
+        // the timeout gets cancelled.
+        //
+        // Upstream used 30 ms; on ESP32 the RX `End` event was not firing
+        // through `embassy_futures::select` within that window, so every
+        // bus read ate the full 30 ms (search-all-ROMs took ~25 s for 6
+        // devices). 2 ms is well above the longest legitimate operation:
+        // the reset pulse is ~1.26 ms of TX + a ~60–240 µs slave presence
+        // pulse, and exchange_bits transactions are ~150 µs. So 2 ms still
+        // leaves plenty of margin for the RX engine to drain its captured
+        // pulse codes via the 1 ms idle threshold.
+        let delay = [PulseCode::new(Level::Low, 2000, Level::Low, 0)];
         if self.input.level() == Level::Low {
-            Err(Error::InputNotHigh)?;
+            return Err(Error::InputNotHigh);
         }
-        // This relies on select polling in order to set up the rx & tx registers, which is not strictly documented behavior.
-        let res = select(self.rx.receive(indata), async {
-            let r = self.tx.transmit(data).await;
-            let _ = self.tx.transmit(&delay).await;
+
+        // Split borrows so both halves of the select can mutate their own
+        // channel without aliasing.
+        let rx = &mut self.rx;
+        let tx = &mut self.tx;
+
+        // Polling order matters: select drives RX setup first, then TX, which
+        // mirrors how the upstream crate relied on the RMT registers being
+        // armed in that order.
+        let res = select(rx.receive(indata), async {
+            let r = tx.transmit(data).await;
+            if r.is_ok() {
+                let _ = tx.transmit(&delay).await;
+            }
             r
         })
         .await;
-        // Still need to use the internal interface to cancel the TX-based timeout.
-        self.txchan.stop_tx();
 
         match res {
-            Either::First(Ok(r)) => Ok(r),
-            Either::First(Err(r)) => Err(Error::ReceiveError(r)),
+            Either::First(Ok(_)) => Ok(()),
+            Either::First(Err(e)) => Err(Error::ReceiveError(e)),
             Either::Second(Ok(())) => Err(Error::ReceiveTimedOut),
             Either::Second(Err(e)) => Err(Error::SendError(e)),
         }
@@ -140,7 +138,7 @@ impl<'a, CFG: OneWireConfig> OneWire<'a, CFG> {
     const ZERO_BIT_LEN: u16 = 70;
     const ONE_BIT_LEN: u16 = 3;
 
-    pub fn encode_bit(bit: bool) -> u32 {
+    pub fn encode_bit(bit: bool) -> PulseCode {
         if bit {
             PulseCode::new(
                 Level::High,
@@ -158,22 +156,17 @@ impl<'a, CFG: OneWireConfig> OneWire<'a, CFG> {
         }
     }
 
-    pub fn decode_bit(code: u32) -> bool {
-        let len = code.length1();
-        if len < 20 {
-            true
-        } else {
-            false
-        }
+    pub fn decode_bit(code: PulseCode) -> bool {
+        code.length1() < 20
     }
 
     pub async fn exchange_byte(&mut self, byte: u8) -> Result<u8, Error> {
-        let mut data = [PulseCode::empty(); 10];
-        let mut indata = [PulseCode::empty(); 10];
+        let mut data = [PulseCode::default(); 10];
+        let mut indata = [PulseCode::default(); 10];
         for n in 0..8 {
-            data[n] = Self::encode_bit(0 != byte & 1 << n);
+            data[n] = Self::encode_bit(0 != byte & (1 << n));
         }
-        let _res = self.send_and_receive(&mut indata, &data).await?;
+        self.send_and_receive(&mut indata, &data).await?;
         let mut res: u8 = 0;
         for n in 0..8 {
             if Self::decode_bit(indata[n]) {
@@ -184,11 +177,11 @@ impl<'a, CFG: OneWireConfig> OneWire<'a, CFG> {
     }
 
     pub async fn send_byte(&mut self, byte: u8) -> Result<(), Error> {
-        let mut data = [PulseCode::empty(); 10];
+        let mut data = [PulseCode::default(); 10];
         for n in 0..8 {
-            data[n] = Self::encode_bit(0 != byte & 1 << n);
+            data[n] = Self::encode_bit(0 != byte & (1 << n));
         }
-        let _res = self.tx.transmit(&data).await?;
+        self.tx.transmit(&data).await?;
         Ok(())
     }
 
@@ -199,12 +192,12 @@ impl<'a, CFG: OneWireConfig> OneWire<'a, CFG> {
     where
         [(); N + 1]:,
     {
-        let mut data = [PulseCode::empty(); N + 1];
-        let mut indata = [PulseCode::empty(); N + 1];
+        let mut data = [PulseCode::default(); N + 1];
+        let mut indata = [PulseCode::default(); N + 1];
         for n in 0..N {
             data[n] = Self::encode_bit(bits[n]);
         }
-        let _res = self.send_and_receive(&mut indata, &data).await?;
+        self.send_and_receive(&mut indata, &data).await?;
         let mut res: [bool; N] = [false; N];
         for n in 0..N {
             res[n] = Self::decode_bit(indata[n]);
@@ -228,6 +221,7 @@ impl<'a, CFG: OneWireConfig> OneWire<'a, CFG> {
 pub enum Error {
     InputNotHigh,
     ReceiveTimedOut,
+    ConfigError(esp_hal::rmt::ConfigError),
     ReceiveError(esp_hal::rmt::Error),
     SendError(esp_hal::rmt::Error),
 }
@@ -250,7 +244,7 @@ impl core::fmt::Debug for Address {
 impl core::fmt::Display for Address {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> Result<(), core::fmt::Error> {
         for k in self.0.to_le_bytes() {
-            core::write!(f, "{:X}", k)?;
+            core::write!(f, "{k:02X}")?;
         }
         Ok(())
     }
@@ -278,6 +272,12 @@ impl From<Error> for SearchError {
     }
 }
 
+impl Default for Search {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Search {
     pub fn new() -> Search {
         Search {
@@ -299,20 +299,7 @@ impl Search {
             complete: false,
         }
     }
-    #[cfg(feature = "search-masks")]
-    pub fn new_with_mask(fixed_bits: u64, bit_mask: u64) {
-        Search {
-            command: 0xEC,
-            address: fixed_bits,
-            address_mask: bit_mask,
-            last_discrepancy: None,
-            complete: false,
-        }
-    }
-    pub async fn next<'d, CFG: OneWireConfig>(
-        &mut self,
-        ow: &mut OneWire<'d, CFG>,
-    ) -> Result<Address, SearchError> {
+    pub async fn next(&mut self, ow: &mut OneWire<'_>) -> Result<Address, SearchError> {
         if self.complete {
             return Err(SearchError::SearchComplete);
         }
@@ -323,10 +310,6 @@ impl Search {
             for id_bit_number in 0..64 {
                 let id_bits = ow.exchange_bits([true, true]).await?;
                 let search_direction = match id_bits {
-                    #[cfg(feature = "search-masks")]
-                    _ if address_mask & (1 << id_bit_number) != 0 => {
-                        address & (1 << id_bit_number) != 0
-                    }
                     [false, true] => false,
                     [true, false] => true,
                     [true, true] => {
@@ -339,7 +322,17 @@ impl Search {
                             last_zero = Some(id_bit_number);
                             false
                         } else {
-                            self.address & (1 << id_bit_number) != 0
+                            // Upstream PR #4: when following a previously-taken
+                            // 0-path at a position before `last_discrepancy`, we
+                            // still have to record it as a `last_zero` candidate
+                            // so a later round can backtrack and walk the 1-path.
+                            // Without this, searches over 3+ devices with certain
+                            // ROM bit patterns terminate early and miss sensors.
+                            let prev_bit = self.address & (1 << id_bit_number) != 0;
+                            if !prev_bit {
+                                last_zero = Some(id_bit_number);
+                            }
+                            prev_bit
                         }
                     }
                 };
