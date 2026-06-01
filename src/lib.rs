@@ -25,6 +25,8 @@ use esp_hal::rmt::{
     TxChannelCreator,
 };
 
+use embedded_onewire::{OneWireAsync, OneWireError, OneWireResult, OneWireStatus};
+
 pub struct OneWire<'a> {
     rx: Channel<'a, Async, Rx>,
     tx: Channel<'a, Async, Tx>,
@@ -214,6 +216,75 @@ impl<'a> OneWire<'a> {
 
     pub async fn send_address(&mut self, val: Address) -> Result<(), Error> {
         self.send_u64(val.0).await
+    }
+}
+
+/// Bus status returned by [`OneWireAsync::reset`].
+///
+/// The RMT master only observes the slave presence pulse; it has no way to
+/// sense a bus short, so [`shortcircuit`](OneWireStatus::shortcircuit) is
+/// always `false`. A bridge backend such as the DS2484 reports both.
+#[derive(Debug, Clone, Copy)]
+pub struct Status {
+    presence: bool,
+}
+
+impl OneWireStatus for Status {
+    fn presence(&self) -> bool {
+        self.presence
+    }
+
+    fn shortcircuit(&self) -> bool {
+        false
+    }
+}
+
+/// Generic async 1-Wire master surface over the RMT bit-banger.
+///
+/// This is the seam that lets higher layers (the DS18B20 task, the search
+/// driver in `embedded-onewire`) run unchanged against either this RMT bus
+/// or an I2C bridge like the `ds2484` crate. Every method forwards to the
+/// inherent RMT primitives above; the blanket `From<E> for OneWireError<E>`
+/// in `embedded-onewire` lets `?` lift our [`Error`] into the trait's error.
+impl OneWireAsync for OneWire<'_> {
+    type Status = Status;
+    type BusError = Error;
+
+    async fn reset(&mut self) -> OneWireResult<Self::Status, Self::BusError> {
+        // Disambiguate from this trait method: call the inherent `reset`.
+        Ok(Status {
+            presence: OneWire::reset(self).await?,
+        })
+    }
+
+    async fn write_byte(&mut self, byte: u8) -> OneWireResult<(), Self::BusError> {
+        self.send_byte(byte).await?;
+        Ok(())
+    }
+
+    async fn read_byte(&mut self) -> OneWireResult<u8, Self::BusError> {
+        // Reading a slot means writing all-ones and sampling what the slave
+        // pulls low — exactly what `exchange_byte` does.
+        Ok(self.exchange_byte(0xFF).await?)
+    }
+
+    async fn write_bit(&mut self, bit: bool) -> OneWireResult<(), Self::BusError> {
+        self.exchange_bits([bit]).await?;
+        Ok(())
+    }
+
+    async fn read_bit(&mut self) -> OneWireResult<bool, Self::BusError> {
+        Ok(self.exchange_bits([true]).await?[0])
+    }
+
+    fn get_overdrive_mode(&mut self) -> bool {
+        false
+    }
+
+    async fn set_overdrive_mode(&mut self, _enable: bool) -> OneWireResult<(), Self::BusError> {
+        // The bit timings (`ZERO_BIT_LEN`/`ONE_BIT_LEN`) are fixed to
+        // standard speed; overdrive isn't supported on this master.
+        Err(OneWireError::Unimplemented)
     }
 }
 
